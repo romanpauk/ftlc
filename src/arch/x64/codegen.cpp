@@ -8003,7 +8003,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     s_->img.mod = &m;
     s_->img.optimize = opts_.optimize && !m.optimize_size;
-    s_->img.link.tcb = add_tcb_global(m);
+    s_->img.link.tcb = add_tcb_global(m, opts_.preserve_tls);
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     s_->memo_calls.clear();
     if (memo_on)

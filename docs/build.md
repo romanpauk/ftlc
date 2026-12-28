@@ -28,6 +28,9 @@ build/stage2 $flags $memo -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage
 compiler with GCC 14 or later: `g++ -std=c++23 -O0 -w -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage0`
 (and `mkembed`, `mkimage` with g++ the same way), then use `build/stage0` for stage 1.
 
+On x86-64 Linux, `bash tests/freestanding.sh build/stage2` checks the freestanding entry, TLS, and
+debug information using GNU binutils and GDB with native Linux TLS lookup.
+
 ## Other targets
 
 Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `wasm64-wasi`, `wasm32-wasi`. For example

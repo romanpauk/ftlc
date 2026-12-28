@@ -194,7 +194,9 @@ String abbrev_section() {
     return o;
 }
 
-String info_section(const LinkImage& img, u64 text, Files& files, const IR::Module& m, const Vec<u64>& glob_addr) {
+String info_section(
+    const LinkImage& img, u64 text, Files& files, const IR::Module& m, const Vec<u64>& glob_addr, u64 tls_start
+) {
     const Vec<IR::DebugType>& types = m.debug_types;
     String o;
     put_le<u32>(o, 0);
@@ -324,11 +326,19 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
     }
     for (auto [g, t] : m.debug_globals) {
         u64 addr = usize(g) < glob_addr.size() ? glob_addr[g] : 0;
-        if (!addr) continue;
+        bool tls = m.globals[g].tls;
+        if (!addr || (tls && !tls_start)) continue;
         put_uleb(o, AbbrevGlobal);
         name(o, m.globals[g].name);
         ref(t);
-        put_uleb(o, 9), o += '\x03', put_le<u64>(o, addr);
+        if (tls) {
+            usize len_at = o.size();
+            o += '\0', o += '\x10', put_uleb(o, addr - tls_start); // DW_OP_constu
+            o += '\x9b'; // DW_OP_form_tls_address
+            o[len_at] = char(o.size() - len_at - 1);
+        } else {
+            put_uleb(o, 9), o += '\x03', put_le<u64>(o, addr);
+        }
     }
     o += '\0';
     for (auto [at, t] : refs) patch_le<u32>(o, at, t >= 0 ? type_at[t] : 0);
@@ -339,11 +349,11 @@ String info_section(const LinkImage& img, u64 text, Files& files, const IR::Modu
 }
 
 Vec<Pair<const char*, String>> dwarf_sections(
-    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
+    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr, u64 tls_start
 ) {
     Files files;
     if (img.input) files.of(img.input);
-    String info = info_section(img, text, files, m, glob_addr);
+    String info = info_section(img, text, files, m, glob_addr, tls_start);
     String line = line_program(img, text, files);
     Vec<Pair<const char*, String>> out;
     out.push_back({".debug_info", std::move(info)});

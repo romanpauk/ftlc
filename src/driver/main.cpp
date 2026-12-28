@@ -239,6 +239,7 @@ struct Options {
     enum class Lang : i8 { ByExtension, C, Cxx, Asm, AsmCpp };
     Vec<Lang> input_langs;
     String facts;
+    String entry;
     String p1689_file, p1689_target;
     String plugin_out;
     String profile, pgo_train;
@@ -258,6 +259,7 @@ struct Options {
     bool reactor = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
+    bool freestanding = false;
     bool compile_only = false;
     bool syntax_only = false;
     u8 test_crash = 0;
@@ -395,6 +397,8 @@ constexpr Pair<const char*, const char*> help_topics[] = {
     {"output",
      "-o <file>\twrite the program to <file> (default: a.out)\n"
      "-c\tcompile only: one .o file per source file\n"
+     "-ffreestanding\tbuild freestanding C or C++ for x86-64 Linux\n"
+     "-e <name>\tselect a freestanding executable's entry function\n"
      "-S\twrite an assembly listing (.s)\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
@@ -801,7 +805,7 @@ constexpr AcceptedOption accepted_f_options[] = {
     {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"}, {"-ffp-contract=*"},
     {"-f[no-]trapping-math"}, {"-fexcess-precision=*"},
     {"-f[no-]exceptions"}, {"-f[no-]rtti"}, {"-f[no-]asynchronous-unwind-tables"}, {"-f[no-]unwind-tables"},
-    {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"}, {"-fhosted"},
+    {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"},
     {"-fcontracts-client-check=none"}, {"-fcontracts-definition-check=on"}, {"-f[no-]contract-checks-outlined"},
     {"-f[no-]contract-disable-optimized-checks"}, {"-f[no-]contracts-conservative-ipa"},
     {"-fstrong-eval-order"}, {"-fstrong-eval-order=all"}, {"-fsigned-bitfields"}, {"-fuse-cxa-atexit"},
@@ -832,7 +836,8 @@ const AcceptedOption* accepted_f_option(StringView a) {
 }
 
 bool takes_value(StringView a) {
-    return a == "-o" || a == "-x" || a == "-I" || a == "-j" || a == "-l" || a == "-L" || a == "-MF" || a == "-MT" || a == "-MQ"
+    return a == "-o" || a == "-e" || a == "--entry" || a == "-x" || a == "-I" || a == "-j" || a == "-l" || a == "-L"
+        || a == "-MF" || a == "-MT" || a == "-MQ"
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
         || a == "--pgo-train" || a == "--embed-directory"
@@ -913,7 +918,13 @@ Options parse_args(int argc, char** argv) {
             o.opt_level = a.find_first_not_of('0', 2) == String::npos ? 0 : 3, level_given = true;
         else if (a == "-o" && i + 1 < argc) o.output = argv[++i], o.output_set = true;
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
+        else if (((a == "-e" || a == "--entry") && i + 1 < argc) || a.starts_with("--entry=")) {
+            o.entry = a.starts_with("--entry=") ? a.substr(8) : String(argv[++i]);
+            if (o.entry.empty()) option_error("'%s': expected an entry function name", a.c_str());
+        }
         else if (a == "-c") o.compile_only = true;
+        else if (a == "-ffreestanding" || a == "-fno-hosted") o.freestanding = true;
+        else if (a == "-fhosted" || a == "-fno-freestanding") o.freestanding = false;
         else if (a == "-E") o.preprocess = true;
         else if (a == "-P") o.linemarkers = false;
         else if (a == "-dM") o.dump_macros = true;
@@ -1255,6 +1266,10 @@ Options parse_args(int argc, char** argv) {
         if (o.inputs.empty()) std::exit(0);
     }
     if (o.inputs.empty()) usage("no input files", nullptr, true);
+    if (o.freestanding && !(Ftl::target_is_x64 && Ftl::target_os_linux))
+        option_error("'-ffreestanding' is supported for x86-64 Linux only");
+    if (!o.entry.empty() && (!o.freestanding || o.compile_only || o.preprocess || o.syntax_only))
+        option_error("'-e' requires a freestanding executable build");
     for (usize k = 0; k < o.inputs.size(); ++k) {
         StringView in = o.inputs[k];
         usize slash = in.rfind('/');
@@ -1339,6 +1354,8 @@ Options parse_args(int argc, char** argv) {
                                 + (o.pie ? std::format("#define __pie__ {0}\n#define __PIE__ {0}\n", int(o.pie)) : ""));
     if (o.link.unsigned_char != !Ftl::arch_info.char_signed)
         o.predefs = (o.link.unsigned_char ? "#define __CHAR_UNSIGNED__ 1\n" : "#undef __CHAR_UNSIGNED__\n") + o.predefs;
+    if (o.freestanding)
+        o.predefs.insert(0, "#undef __STDC_HOSTED__\n#define __STDC_HOSTED__ 0\n");
     return o;
 }
 
@@ -2155,7 +2172,7 @@ void lines(StringView t, auto&& each) {
     for (usize a = 0, b; a < t.size(); a = b + 1) b = min(t.find('\n', a), t.size()), each(t.substr(a, b - a));
 }
 
-void select_members(Vec<Unit>& units) {
+void select_members(Vec<Unit>& units, StringView entry) {
     if (none_of(units, &Unit::member)
         || any_of(units, [](const Unit& u) { return !u.summarized; }))
         return;
@@ -2170,7 +2187,7 @@ void select_members(Vec<Unit>& units) {
     };
     for (usize k = 0; k < units.size(); ++k)
         if (!units[k].member) take(k);
-    if (!defined.contains("main")) wanted.insert("main");
+    if (!defined.contains(entry)) wanted.insert(entry);
     for (const String& w : link_want)
         if (!defined.contains(w)) wanted.insert(w);
     for (bool more = true; more;) {
@@ -3138,6 +3155,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.entry = !opt.entry.empty() ? StringView(opt.entry)
+                      : opt.freestanding && !object && !opt.assembly ? "main" : StringView();
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3197,7 +3216,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
+    if (!prog.main && !opt.assembly && !opt.reactor)
+        fatal("undefined reference to '{}'", opt.entry.empty() ? "main" : StringView(opt.entry));
     if (!prog.main)
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit) prog.roots.push_back(f);
@@ -3271,6 +3291,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.isa = opt.isa;
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
     co.symbols = opt.assembly;
+    co.preserve_tls = opt.freestanding;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     Backend::Executable exe(co);
@@ -3814,7 +3835,8 @@ int compile_main(Options& opt) {
         if (!is_object_path(in)) units.push_back(unit_from_source(opt, in, &dirs, k)), units.back().fresh = sources = true;
         else if (first_mention(in)) read_objects(in, units);
     }
-    select_members(units);
+    StringView entry = opt.entry.empty() ? "main" : StringView(opt.entry);
+    select_members(units, entry);
     if (opt.level_default) {
         int objects = -1;
         for (const Unit& u : units) objects = u.fresh ? objects : max(objects, u.opt_level);
@@ -3823,7 +3845,7 @@ int compile_main(Options& opt) {
             for (Unit& u : units) u.opt_level = u.fresh ? objects : u.opt_level;
         }
     }
-    if (units.empty()) Ftl::fatal("undefined reference to 'main'");
+    if (units.empty()) Ftl::fatal("undefined reference to '{}'", entry);
     bool all_w = std::all_of(units.begin(), units.end(), [](const Unit& u) { return u.no_warnings; });
     if (!sources || all_w) {
         Ftl::diag_set_no_warnings(true);

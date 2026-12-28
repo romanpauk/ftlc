@@ -125,11 +125,42 @@ Program Parser::run() {
         prog_.ubsan = rt(HookId::rt_ubsan);
         drain_lazy();
     }
-    for (Func* f : prog_.funcs)
-        if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
-    if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
-        && m->ty->base->kind != TypeKind::Int)
-        fatal(m->loc, "'main' must return 'int'");
+    if (StringView entry = parse_setup.entry; !entry.empty()) {
+        Func* wrong_linkage = nullptr;
+        for (Func* f : prog_.funcs) {
+            if (f->runtime || f->cls || f->link || !f->body) continue;
+            StringView name = interner().name(f->name);
+            if (f->extern_c)
+                if (usize pos = name.rfind("::"); pos != StringView::npos) name.remove_prefix(pos + 2);
+            if (name != entry) continue;
+            bool external = !(f->attrs & FnAttr::Internal);
+            for (u32 ns = f->ns; ns && external; ns = nss_[ns].parent) external = nss_[ns].sym != 0;
+            bool c_abi = f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx());
+            if (!external || !(c_abi || (entry == "main" && !f->ns))) {
+                wrong_linkage = f;
+                continue;
+            }
+            if (prog_.main) fatal(f->loc, "multiple definitions of freestanding entry '{}'", entry);
+            prog_.main = f;
+        }
+        if (!prog_.main) {
+            if (wrong_linkage) fatal(wrong_linkage->loc, "freestanding entry '{}' must have external C linkage", entry);
+            fatal("no definition of freestanding entry '{}'", entry);
+        }
+        Func* f = prog_.main;
+        const auto& ps = f->ty->params;
+        Type* char_pp = ptr(char_ptr_type);
+        bool args = ps.empty() || ((ps.size() == 2 || ps.size() == 3) && same_type(ps[0], int_type)
+            && same_type(ps[1], char_pp) && (ps.size() == 2 || same_type(ps[2], char_pp)));
+        if (!same_type(f->ty->base, int_type) || !args || f->ty->variadic || f->constexpr_kind == 3)
+            fatal(f->loc, "freestanding entry '{}' must be callable as int(void), int(int, char**), or int(int, char**, char**)", entry);
+    } else {
+        for (Func* f : prog_.funcs)
+            if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+        if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
+            && m->ty->base->kind != TypeKind::Int)
+            fatal(m->loc, "'main' must return 'int'");
+    }
     for (const LazyStatic& ls : lazy_statics_)
         if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
     for (auto [g, c] : constinit_later_)
@@ -220,7 +251,11 @@ Program Parser::run() {
         warn_fp_casts();
     if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
-        Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
+        Stmt* init;
+        {
+            Override in_entry(fn_, parse_setup.entry.empty() ? fn_ : prog_.main);
+            init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
+        }
         if (prog_.main == statics_main_) {
             Vec<Stmt*>& l = prog_.main->body->list();
             for (Stmt* x : global_init_->body->list())
@@ -230,8 +265,9 @@ Program Parser::run() {
         } else b->list() = {init, prog_.main->body};
         prog_.main->body = b;
     }
-    for (Func* f : prog_.funcs)
-        if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+    if (parse_setup.entry.empty())
+        for (Func* f : prog_.funcs)
+            if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);

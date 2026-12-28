@@ -481,8 +481,8 @@ class Lowerer {
             for (usize k = 0; k < prog.globals.size(); ++k) {
                 const Var* g = prog.globals[k];
                 StringView n = interner().name(g->name);
-                if (g->tls || n.empty() || n.starts_with("__") || n.find_first_of(".<> ") != StringView::npos
-                    || g->id != i32(k))
+                if ((g->tls && !(target_os_linux && target_is_x64)) || n.empty() || n.starts_with("__")
+                    || n.find_first_of(".<> ") != StringView::npos || g->id != i32(k))
                     continue;
                 if (i32 t = l.debug_type(g->ty); t >= 0) mod.debug_globals.push_back({static_cast<i32>(k), t});
             }

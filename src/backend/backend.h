@@ -12,6 +12,7 @@ namespace Ftl::Backend {
 struct CodegenOptions {
     const char* input = nullptr;
     bool optimize = false;
+    bool preserve_tls = false;
     u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
@@ -150,11 +151,11 @@ struct LinkImage {
 };
 
 Vec<Pair<const char*, String>> dwarf_sections(
-    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr
+    const LinkImage& img, u64 text, const IR::Module& m, const Vec<u64>& glob_addr, u64 tls_start = 0
 );
 
-inline i32 add_tcb_global(IR::Module& m) {
-    if (target_os_unix && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))
+inline i32 add_tcb_global(IR::Module& m, bool preserve_tls = false) {
+    if (target_os_unix && !preserve_tls && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))
         for (auto& g : m.globals) g.tls = false;
     IR::Global tcb;
     tcb.name = "__ftl_tcb";

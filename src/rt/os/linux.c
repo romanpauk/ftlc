@@ -301,6 +301,12 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
   *(char**)tcb = tcb;
   if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
   char* block = tcb - tls;
+#if defined(__x86_64__) && !defined(__ftl_host_os__)
+  // Match the static executable's DTV layout in write_executable.
+  enum { dtv_pointer = 8, dtv_offset = 32, dtv_module_one = dtv_offset + 16 };
+  *(char**)(tcb + dtv_pointer) = tcb + dtv_offset;
+  *(char**)(tcb + dtv_module_one) = block;
+#endif
   void* memcpy(void* d, const void* s, unsigned long n);
   long init = __ftl_tls_info[4];
   if (init) memcpy(block + tls - init, (char*)__ftl_tls_info[0] + tls - init, (unsigned long)init);

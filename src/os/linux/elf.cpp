@@ -19,6 +19,7 @@ struct SymbolData {
     u64 data_addr;
     usize ro_off, ro_size;
     u64 ro_addr;
+    u64 tls_start;
     const Vec<u64>* glob_addr;
     const Vec<u8>* glob_live;
 };
@@ -86,7 +87,7 @@ struct SymbolData {
     usize str_off = base + tail.size();
     put(strtab.data(), strtab.size());
     Vec<Pair<const char*, String>> dwarf;
-    if (img.debug) dwarf = dwarf_sections(img, image_base + text_off, m, *sd.glob_addr);
+    if (img.debug) dwarf = dwarf_sections(img, image_base + text_off, m, *sd.glob_addr, sd.tls_start);
     Vec<usize> dwarf_off;
     for (auto& [name, bytes] : dwarf) {
         dwarf_off.push_back(base + tail.size());
@@ -243,7 +244,17 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     u64 tls_init = tls_init_start ? tcb_addr - tls_init_start : 0;
     glob_addr[img.tcb] = tcb_addr;
     data.resize(data.size() + 64, 0);
-    std::memcpy(data.data() + (tcb_addr - data_addr), &tcb_addr, 8);
+    u8* tcb = image_at(tcb_addr);
+    std::memcpy(tcb, &tcb_addr, 8);
+    if constexpr (target_os_linux && target_is_x64) {
+        // GDB's static TLS lookup reads the dynamic thread vector at FS:8.
+        // Slot zero uses FS:32, with the stack canary in its padding at FS:40.
+        // Slot one holds this executable's TLS block. See __ftl_thread_create.
+        constexpr usize dtv_pointer = 8, dtv_offset = 32, dtv_module_one = dtv_offset + 16;
+        u64 dtv_addr = tcb_addr + dtv_offset;
+        std::memcpy(tcb + dtv_pointer, &dtv_addr, 8);
+        std::memcpy(tcb + dtv_module_one, &tls_start, 8);
+    }
     u64 tls_image = data_addr + data.size() - (tls_size - tls_init);
     data.resize(data.size() + tls_init, 0);
     usize bss = data.size();
@@ -391,7 +402,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     if (syms)
         append_symbols(out, tail, data_off + data.size(), img, m,
                        {text_off, data_off, data.size(), max<usize>(bss, data.size()), data_addr, ro_off,
-                        ro.size(), ro_addr, &glob_addr, &glob_live});
+                        ro.size(), ro_addr, target_is_x64 ? tls_start : 0, &glob_addr, &glob_live});
     const u8 pad[16] = {};
     auto bytes = [](const void* p, usize n) { return StringView(static_cast<const char*>(p), n); };
     write_output_file(path,

@@ -8874,17 +8874,41 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
 }
 
 void Parser::wrap_main_for_statics() {
-    if (static_objs_.empty() || !prog_.main) return;
+    bool custom_entry = !parse_setup.entry.empty() && parse_setup.entry != "main";
+    if (!prog_.main || (static_objs_.empty() && !custom_entry)) return;
     for (usize i = 0; i < static_objs_.size(); ++i)
         if (Func* d = full_dtor(static_objs_[i].obj->ty->elem()); d && !d->body) use(d), drain_lazy();
     Func* user = prog_.main;
-    user->name = interner().intern("main.user");
+    if (!custom_entry) user->name = interner().intern("main.user");
     Func* w = arena().make<Func>();
-    w->name = interner().intern("main");
+    w->name = interner().intern(custom_entry ? "__ftl_program.entry" : "main");
     w->ty = user->ty;
     w->loc = user->loc;
     prog_.funcs.push_back(w);
     SrcLoc loc = user->loc;
+    {
+        InFunc in_entry(*this, w);
+        Vec<Expr*> args;
+        for (Var* p : user->params) {
+            Var* v = new_var(p->name, p->ty);
+            v->loc = loc;
+            w->params.push_back(v);
+            w->locals.push_back(v);
+            args.push_back(var_ref(v, loc));
+        }
+        Expr* invoke;
+        if (custom_entry) {
+            invoke = call(user, std::move(args), loc);
+        } else {
+            invoke = mk(ExprKind::Call, int_type, loc);
+            invoke->fn = user;
+            invoke->set_args(std::move(args));
+            use(user);
+        }
+        w->body = block_of({return_of(invoke, loc)}, loc);
+    }
+    prog_.main = w;
+    if (static_objs_.empty()) return;
     Func* sf = internal_func(interner().intern("main.statics"), void_type, {});
     sf->loc = loc;
     Override in_sf(fn_, sf);
@@ -8952,21 +8976,10 @@ void Parser::wrap_main_for_statics() {
     sb->list().push_back(again);
     sf->body = sb;
     fn_ = w;
-    Expr* call_main = mk(ExprKind::Call, int_type, loc);
-    call_main->fn = user;
-    for (Var* p : user->params) {
-        Var* v = new_var(p->name, p->ty);
-        v->loc = loc;
-        w->params.push_back(v);
-        w->locals.push_back(v);
-        call_main->args().push_back(var_ref(v, loc));
-    }
-    use(user);
     use(sf);
-    w->body = block_of({expr_stmt(
-        rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc), loc
-    ), return_of(call_main, loc)}, loc);
-    prog_.main = statics_main_ = w;
+    Expr* install = rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc);
+    w->body->list().insert(w->body->list().begin(), expr_stmt(install, loc));
+    statics_main_ = w;
 }
 
 bool Parser::converted_to_defaulted_cmp(Expr*& l, Expr*& r, SrcLoc loc, u8 need) {

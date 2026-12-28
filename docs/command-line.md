@@ -25,6 +25,33 @@ ftlc -MD -MF dep.d main.c   # make dependencies (also -MMD -MT -MP)
 An object file (`-c`) and an archive of them hold the source text, absolute paths and the `-D` definitions:
 treat them as source; only `ftlc` can link them. To share a program without its source, ship the linked executable.
 
+### Freestanding Linux programs
+
+On x86-64 Linux, `-ffreestanding` sets `__STDC_HOSTED__` to `0` for C and C++ source files.
+FTLC links a static user-mode ELF executable and supplies the compiler runtime for language features
+such as C++ exceptions, object initialization, and thread-local storage. FTLC's built-in library
+headers remain available as extensions. Use `-g` for source-level debug information and file-scope
+TLS variable locations. Inspecting TLS by name requires a debugger that supports native Linux TLS
+lookup, such as GDB 18.
+
+Use `-e <name>` or `--entry=<name>` to select the program's entry function. Define it as a C function,
+or use `extern "C"` in C++. It returns `int` and takes either no arguments or `int argc, char** argv`,
+with an optional third parameter `char** envp`. The startup code initializes the current thread's TLS
+and C++ objects, then calls the entry function. Its return value becomes the process exit status.
+The default entry is `main`.
+
+```cpp
+extern "C" int app(void) { return 42; }
+```
+
+```sh
+ftlc -ffreestanding -g -e app app.cpp -o app
+./app                         # exits with status 42
+```
+
+`-ffreestanding -c` still writes an FTLC source object. The object keeps the hosted macro setting
+from its compile command when FTLC links it with other files.
+
 ## Speed
 
 ```sh
