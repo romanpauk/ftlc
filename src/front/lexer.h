@@ -340,6 +340,8 @@ struct LexOptions {
     StringView defer_macros;
     u32 defer_line = 0;
     u8 contracts = 0;
+    bool freestanding = false;
+    bool no_stdinc = false;
 };
 extern LexOptions lex_options;
 enum : u8 { ContractIgnore = 1, ContractObserve, ContractEnforce, ContractQuickEnforce };

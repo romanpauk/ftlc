@@ -80,7 +80,7 @@ Program Parser::run() {
         if (auto it = find(prog_.globals, g); it != prog_.globals.end())
             prog_.globals.erase(it), prog_.globals.push_back(g);
     if (diag_errors()) diag_finish();
-    prog_.roots.push_back(rt(HookId::rt_exit));
+    if (!lex_options.freestanding) prog_.roots.push_back(rt(HookId::rt_exit));
     if (!target_start_hook.empty() && runtime_func(target_start_hook))
         prog_.roots.push_back(rt(target_start_hook));
     if (profiling)
@@ -126,7 +126,7 @@ Program Parser::run() {
         drain_lazy();
     }
     for (Func* f : prog_.funcs)
-        if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+        if (!lex_options.freestanding && !f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
         && m->ty->base->kind != TypeKind::Int)
         fatal(m->loc, "'main' must return 'int'");
@@ -231,10 +231,16 @@ Program Parser::run() {
         prog_.main->body = b;
     }
     for (Func* f : prog_.funcs)
-        if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
+        if (!lex_options.freestanding && !f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
+    if (lex_options.freestanding)
+        for (Func* f : prog_.funcs)
+            if (f->body && f->declared_inline && !(f->attrs & FnAttr::Internal)
+                && (gnu_inline_only_.contains(f)
+                    || (!gnu89_inline && !(f->attrs & FnAttr::GnuInline) && !f->c_ext_unit)))
+                f->body = nullptr;
     std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);

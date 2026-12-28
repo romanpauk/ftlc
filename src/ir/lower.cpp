@@ -363,6 +363,7 @@ class Lowerer {
     static Module run(Program& prog, const LowerOptions& opts) {
         LowerShared sh{prog, opts};
         Module& mod = sh.mod;
+        mod.freestanding = opts.freestanding;
         mod.strings = std::move(*prog.strings);
         mod.string_used.assign(mod.strings.size(), false);
         mod.global_uses_ready = true;
@@ -380,7 +381,8 @@ class Lowerer {
             if (weak_undef(f)) std::fill(g->data.begin(), g->data.end(), 0);
         for (auto& [g, off, f] : prog.weak_inits)
             if (weak_undef(f)) std::fill_n(g->data.begin() + off, target_ptr_size, 0);
-        Vec<Pair<Var*, u32>> bounds = prog.section_vars.empty() ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
+        Vec<Pair<Var*, u32>> bounds;
+        if (!opts.freestanding && !prog.section_vars.empty()) bounds = section_bounds(prog);
         mod.globals.reserve(prog.globals.size());
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
@@ -394,6 +396,10 @@ class Lowerer {
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
+            if (opts.freestanding) {
+                gl.undefined = g->undefined || g->weak_undef;
+                gl.local = g->object_local;
+            }
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->relocs) {
                 if (r.target && r.target->weak_undef) [[unlikely]] {
@@ -407,7 +413,9 @@ class Lowerer {
                 if (!r.target) mod.string_used[r.string_index] = true;
             }
         }
-        if (!prog.section_vars.empty()) place_sections(sh, bounds);
+        if (opts.freestanding) {
+            for (auto [g, section] : prog.section_vars) mod.globals[g->id].section = interner().name(section);
+        } else if (!prog.section_vars.empty()) place_sections(sh, bounds);
         LoweredRefs top;
         u64 bodies = 0;
         for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;

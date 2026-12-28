@@ -492,6 +492,11 @@ void fold_unwritten_globals(Module& m) {
     }
     for (usize g = 0; g < n; ++g) {
         const auto& name = m.globals[g].name;
+        if (m.freestanding && !m.globals[g].local) {
+            taken[g] = 1;
+            if (m.globals[g].undefined || !m.globals[g].readonly) written[g] = 1;
+            continue;
+        }
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
@@ -2019,7 +2024,8 @@ bool reload_constant_loads(const Module& m, Function& f) {
             a = a->ops[0]->op == Op::GlobalAddr || a->ops[0]->op == Op::Add ? a->ops[0] : a->ops[1];
         if (a->op != Op::GlobalAddr || a->imm < 0 || usize(a->imm) >= m.globals.size()) return false;
         auto g = usize(a->imm);
-        return !m.globals[g].tls && (m.globals[g].readonly || (g < m.written_globals.size() && !m.written_globals[g]));
+        return !m.globals[g].tls && !m.globals[g].undefined
+            && (m.globals[g].readonly || (g < m.written_globals.size() && !m.written_globals[g]));
     };
     auto branch = [](const Block* b) {
         const Inst* t = b->terminator();

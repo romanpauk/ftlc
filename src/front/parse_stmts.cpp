@@ -1726,6 +1726,7 @@ Var* Parser::outer_var(u32 sym, u32 ns, Type* ty, bool tls, bool is_const, SrcLo
         g->ty = ty;
         g->loc = loc;
         g->global = true;
+        g->object_local = false;
         g->tls = tls;
         g->is_const = is_const;
         g->undefined = undef;

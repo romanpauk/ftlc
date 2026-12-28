@@ -109,6 +109,7 @@ i64 Parser::func_id(Func* f, Type* sig) {
 }
 
 Expr* Parser::func_address(Func* f, SrcLoc loc) {
+    if (lex_options.freestanding) fatal(loc, "function pointers are not supported in freestanding objects");
     Type* vt = visible_func_type(f);
     if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
@@ -1000,6 +1001,7 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
 }
 
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
+    if (lex_options.freestanding) fatal(loc, "function pointers are not supported in freestanding objects");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->base->is_aggregate()) {

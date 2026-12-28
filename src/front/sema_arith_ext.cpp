@@ -13,6 +13,8 @@ Type* Parser::sf_type(u32 sym) {
     Type*& t = sf_types_[sym - S___ftl_ld];
     if (t) return t;
     auto it = tags_.find(interner().intern(tags[sym - S___ftl_ld]));
+    if (it == tags_.end() && lex_options.freestanding)
+        fatal(peek().loc(), "this floating-point type needs the FTLC runtime");
     if (it == tags_.end()) fatal(peek().loc(), "internal: floating runtime type missing");
     return t = it->second;
 }
@@ -361,6 +363,8 @@ Expr* Parser::sf_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 
 Type* Parser::int128_type(bool uns) {
     auto it = tags_.find(interner().intern(uns ? "__ftl_u128" : "__ftl_i128"));
+    if (it == tags_.end() && lex_options.freestanding)
+        fatal(peek().loc(), "128-bit integers need the FTLC runtime");
     if (it == tags_.end()) fatal(peek().loc(), "internal: __int128 runtime types missing");
     return it->second;
 }
@@ -759,6 +763,8 @@ Type* Parser::cplx_type(Type* part) {
     static const char* const sf[] = {"__ftl_cplx", "__ftl_cplxf128", "__ftl_cplxf16", "__ftl_cplxbf16"};
     const char* name = is_sf(part) ? sf[sf_index(part)] : part->kind == TypeKind::Float ? "__ftl_cplxf" : sf[0];
     auto it = tags_.find(interner().intern(name));
+    if (it == tags_.end() && lex_options.freestanding)
+        fatal(peek().loc(), "complex types need the FTLC runtime");
     if (it == tags_.end()) fatal(peek().loc(), "internal: complex runtime types missing");
     return it->second;
 }
