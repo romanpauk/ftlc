@@ -389,11 +389,6 @@ static bool atomic_builtin_name(StringView n) {
 }
 
 bool builtin_header(StringView name, bool cxx, bool angled) {
-    if (lex_options.freestanding) {
-        static constexpr StringView headers[] = {"float.h", "iso646.h", "limits.h", "stdalign.h", "stdbool.h",
-                                                  "stddef.h", "stdint.h", "stdnoreturn.h", "string.h"};
-        return !lex_options.no_stdinc && std::ranges::contains(headers, name);
-    }
     if (name.find_first_of("./") == StringView::npos)
         return cxx
             && (cxx_standard_header(name) || name == "codecvt" || name == "strstream" || name == "text_encoding"
@@ -1584,7 +1579,6 @@ struct Preprocessor {
         return x87_long_double ? 1 : 2;
     }
     void predefine_flags() {
-        if (lex_options.freestanding) int_macro("__STDC_HOSTED__", 0);
         if (x87_long_double) int_macro("__FTL_X87_LONG_DOUBLE", 1);
         if (!lex_options.cxx && gnu89_inline) {
             macros.erase(interner().intern("__GNUC_STDC_INLINE__"));

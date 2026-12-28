@@ -12,8 +12,6 @@ namespace Ftl::Backend {
 struct CodegenOptions {
     const char* input = nullptr;
     bool optimize = false;
-    bool freestanding = false;
-    bool no_red_zone = false;
     u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
@@ -96,7 +94,7 @@ struct CallConv {
 
 enum class RelocKind : u8 {
     CallRel32,  CallRel32Off,  Abs32,          Rel32,         Abs32Code,  FuncAbs32,  TableAbs32,  TpOff32,
-    A64Call26,  A64MovAbs32,   A64MovTpOff32,  A64AdrPage21,  A64Lo12,   Abs64Code,
+    A64Call26,  A64MovAbs32,   A64MovTpOff32,  A64AdrPage21,  A64Lo12,
 };
 struct Reloc {
     u32 at;
@@ -182,9 +180,6 @@ inline u64 fp_bits(f64 x, bool single) {
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
-#if defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX)
-void write_elf_object(const char* path, LinkImage& img, IR::Module& m);
-#endif
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);

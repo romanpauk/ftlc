@@ -176,7 +176,7 @@ void Parser::restore(const SavedState& st) {
 }
 
 [[gnu::always_inline]] bool Parser::in_runtime() const {
-    if (pos_ < user_start_) return !lex_options.freestanding;
+    if (pos_ < user_start_) return true;
     if (pos_ - rt_memo_lo_ < rt_memo_len_) return rt_memo_;
     return in_runtime_slow();
 }
@@ -1285,15 +1285,12 @@ Type* Parser::typedef_named(u32 sym) const {
 
 Func* Parser::rt(StringView name) {
     Func* f = runtime_func(name);
-    if (!f && lex_options.freestanding) fatal(peek().loc(), "'{}' needs the FTLC runtime", name);
     if (!f) fatal("internal: runtime function '{}' missing", name);
     use(f);
     return f;
 }
 
 Func* Parser::rt(HookId h) {
-    if (!hook(h) && lex_options.freestanding)
-        fatal(peek().loc(), "'{}' needs the FTLC runtime", hook_name(usize(h)));
     if (!hook(h))
         fatal(
             "internal: runtime function hook '{}' missing", hook_name(usize(h)));

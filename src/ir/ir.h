@@ -742,9 +742,6 @@ struct Global {
     bool tls = false;
     bool lazy_guard = false;
     bool readonly = false;
-    bool undefined = false;
-    bool local = false;
-    String section;
     struct Reloc {
         u32 offset;
         i32 string_index;
@@ -792,7 +789,6 @@ struct Module {
     bool coroutines = false;
     bool gnu_vectors = false;
     bool reactor = false;
-    bool freestanding = false;
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;

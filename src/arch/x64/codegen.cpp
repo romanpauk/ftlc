@@ -33,7 +33,6 @@ struct SymReloc {
     bool local = false;
     bool code = false;
     bool rel = false;
-    bool wide = false;
 };
 struct CallFix {
     usize at;
@@ -72,7 +71,6 @@ struct Image {
     LinkImage link;
     IR::Module* mod = nullptr;
     bool optimize = false;
-    bool freestanding = false;
     UnorderedMap<u64, i32> f64_pool, f32_pool;
     i32 masks_[4] = {-1, -1, -1, -1};
     i32 add_pool_global(Vec<u8> data, u32 align) {
@@ -122,7 +120,7 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
-        if (freestanding || link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
+        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
             return nullptr;
         u64 h = 0;
         auto put = [&](u64 v) {
@@ -178,7 +176,7 @@ struct Image {
         if (!f->fnptr_table.empty()) append_table(f);
         while (a.pos() % (fc.line_aligned ? 64 : optimize ? 16 : 1)) a.byte(0x90);
         if (fc.line_aligned) link.code_align = max<u32>(link.code_align, 64);
-        if (f->align > 16 || (freestanding && f->align)) {
+        if (f->align > 16) {
             while ((a.pos() + fc.entry) % f->align) a.byte(0x90);
             link.code_align = max(link.code_align, f->align);
         }
@@ -199,7 +197,7 @@ struct Image {
         }
         for (CallFix c : fc.calls) add_call(c.at + base, c.target, c.table);
         for (Reloc r : fc.asm_calls) r.at += u32(base), link.relocs.push_back(r);
-        if (link.debug || freestanding) [[unlikely]] {
+        if (link.debug) [[unlikely]] {
             FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
             d.func = f;
             d.start = u32(base), d.entry = u32(base + fc.entry);
@@ -211,8 +209,7 @@ struct Image {
     }
 
     void add_abs(const SymReloc& r) {
-        RelocKind k = r.wide ? RelocKind::Abs64Code
-                    : r.code ? RelocKind::Abs32Code
+        RelocKind k = r.code ? RelocKind::Abs32Code
                     : r.tls  ? RelocKind::TpOff32
                     : r.rel  ? RelocKind::Rel32
                              : RelocKind::Abs32;
@@ -242,6 +239,9 @@ constexpr i32 park_gpr1 = -24, park_gpr2 = -16, park_gpr = -8;
 #if defined(FTL_OS_WINDOWS)
 constexpr Mem teb_slot(i32 k) { return Mem{NoReg, NoReg, 0, 0x1480 + 8 * k}; }
 constexpr i32 teb_canary = 46, teb_tcb = 47, teb_parks = 48;
+Mem red_zone(i32 off) { return Mem{NoReg, NoReg, 0, teb_slot(teb_parks).disp + 128 + off}; }
+#else
+Mem red_zone(i32 off) { return Mem{RSP, NoReg, 1, off}; }
 #endif
 constexpr Reg XTmp = XMM14;
 constexpr Reg XS = static_cast<Reg>(62);
@@ -327,8 +327,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          dbg_(o.debug), freestanding_(o.freestanding), no_red_zone_(o.no_red_zone && !target_os_windows),
-          ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          dbg_(o.debug), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }
@@ -383,8 +382,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool avx_, avx2_;
     bool ai_tried_ = false;
     bool bmi_, bmi2_, lzcnt_, keep_fp_;
-    bool dbg_, freestanding_, no_red_zone_;
-    i32 scratch_top_ = 0;
+    bool dbg_;
     Vec<Reg> param_reg_;
     int ssp_level_;
     Function* ssp_fail_;
@@ -2705,11 +2703,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 spill_off_[k] = -off;
             }
         }
-        if (no_red_zone_) {
-            // Put the temporary-register slots below the locals and spills inside the frame.
-            scratch_top_ = -off;
-            off += sysv.red_zone;
-        }
         i32 body = off - n8;
         if (omit_fp_) {
             i32 frame = body > 0 ? ((body + 7) & ~7) + 8 : 0;
@@ -2801,14 +2794,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return omit_fp_ ? Mem{RSP, NoReg, 1, disp + rsp_delta_} : Mem{RBP, NoReg, 1, disp};
     }
 
-    Mem scratch_mem(i32 off) const {
-#if defined(FTL_OS_WINDOWS)
-        return Mem{NoReg, NoReg, 0, teb_slot(teb_parks).disp + sysv.red_zone + off};
-#else
-        return no_red_zone_ ? frame_mem(scratch_top_ + off) : Mem{RSP, NoReg, 1, off};
-#endif
-    }
-
     Mem spill_mem(i32 l) const { return frame_mem(spill_off_[-1 - l]); }
     bool in_reg(Inst* v) const { return !skip_[v->id] && loc_[v->id] >= 0; }
     bool held_in(Inst* v, Reg r) const { return in_reg(v) && reg_of(v) == r; }
@@ -2817,8 +2802,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool is_imm32(Inst* v) const { return v->op == Op::Const && fits_i32(v->imm); }
     static constexpr i32 sym_placeholder = INT32_MAX;
     bool is_sym_imm(Inst* v) const {
-        return !freestanding_ && (v->op == Op::GlobalAddr || v->op == Op::StrAddr) && skip_[v->id] == Fold::Remat
-            && !(has_tls_ && is_tls_addr(v));
+        return (v->op == Op::GlobalAddr || v->op == Op::StrAddr) && skip_[v->id] == Fold::Remat && !(has_tls_ && is_tls_addr(v));
     }
     void sym_imm_reloc(Inst* v, i64 addend = 0) {
         bool local = v->op == Op::GlobalAddr && v->imm < 0;
@@ -3322,7 +3306,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (auto [at, to] : pos_fix_) a_.patch32(at, u32(i64(to) - i64(at + 4)));
         for (const TableFix& tf : table_fix_) {
             i64 to = i64(block_pos_[jump_target_[tf.target->id]->id]);
-            out_.abs.push_back({u32(tf.at), -1, to, false, false, false, false, true, false, freestanding_});
+            out_.abs.push_back({u32(tf.at), -1, to, false, false, false, false, true});
         }
     }
 
@@ -3516,7 +3500,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (CallFix& c : out_.calls) c.at = map(c.at);
         for (const TableFix& tf : table_fix_) {
             i64 to_pos = i64(new_label[label_of[jump_target_[tf.target->id]->id]]);
-            out_.abs.push_back({u32(map(tf.at)), -1, to_pos, false, false, false, false, true, false, freestanding_});
+            out_.abs.push_back({u32(map(tf.at)), -1, to_pos, false, false, false, false, true});
         }
     }
 
@@ -3611,7 +3595,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                    && (moves[rr].src < 0 || moves[rr].dst < 0 || is_xmm_ty(moves[rr].val->ty)))
                 ++rr;
             if (!fp && park == NoReg) {
-                park = pick_gpr_tmp(R11, scratch_mem(park_edge_gpr), park_saved, true, rr < moves.size());
+                park = pick_gpr_tmp(R11, red_zone(park_edge_gpr), park_saved, true, rr < moves.size());
                 if (park != NoReg) edge_busy_ |= RegMask{1} << park;
                 FTL_CK(if (park_saved) ck_parked_[0] = ck_at(park));
             }
@@ -3671,11 +3655,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             redirect(moves, s, tmp);
         });
         if (park_saved) {
-            a_.mov_rm(park, scratch_mem(park_edge_gpr), true);
+            a_.mov_rm(park, red_zone(park_edge_gpr), true);
             FTL_CK(ck_at(park) = ck_parked_[0]);
         }
         if (xpark_saved) {
-            xmm_load(xpark, scratch_mem(park_xs));
+            xmm_load(xpark, red_zone(park_xs));
             FTL_CK(ck_at(xpark) = ck_parked_[1]);
         }
         FTL_CK(ck_end_edge());
@@ -3683,7 +3667,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         edge_from_ = edge_to_ = nullptr;
     }
     static constexpr i32 edge_park_loc = no_loc + 1;
-    Mem loc_mem(i32 l) const { return l == edge_park_loc ? scratch_mem(park_xs) : spill_mem(l); }
+    Mem loc_mem(i32 l) const { return l == edge_park_loc ? red_zone(park_xs) : spill_mem(l); }
     bool swap_pair(Vec<PMove>& moves) {
         for (usize k = 0; k < moves.size(); ++k) {
             const PMove& a = moves[k];
@@ -4013,19 +3997,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return m;
     }
 
-    bool narrow_abi_value(const Inst* i) const {
-        return freestanding_ && i->ty == Ty::I32 && (i->mem == Ty::I8 || i->mem == Ty::I16);
-    }
-    void extend_abi_value(const Inst* i, Reg r) {
-        if (i->mem == Ty::I8) {
-            if (i->mem_signed) a_.movsx8(r, r);
-            else a_.movzx8(r, r);
-        } else {
-            if (i->mem_signed) a_.movsx16(r, r);
-            else a_.movzx16(r, r);
-        }
-    }
-
     void emit_args() {
         Vec<Inst*> args;
         for (Inst* i : f_.blocks[0]->insts)
@@ -4046,7 +4017,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 continue;
             }
             if (!arg || loc_[arg->id] == no_loc) continue;
-            if (narrow_abi_value(arg)) extend_abi_value(arg, src);
             if (loc_[arg->id] >= 0) {
                 if (loc_[arg->id] != src) rr.push_back({static_cast<Reg>(loc_[arg->id]), src});
             } else {
@@ -4077,7 +4047,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (auto& [arg, off] : from_stack) {
             Reg d = dest(arg, es);
             if (is_xmm(d)) a_.movsd_rm(d, frame_mem(off));
-            else if (narrow_abi_value(arg)) a_.load_ext(d, frame_mem(off), int(ty_size(arg->mem)), arg->mem_signed, false);
             else a_.mov_rm(d, frame_mem(off), true);
             finish(arg, d);
         }
@@ -4904,7 +4873,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static inline const Vec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
-        if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c) || narrow_abi_value(c)) return false;
+        if (!opt_ || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -4964,7 +4933,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Vec<u8> restore_at_;
 
     void shrink_wrap() {
-        if (!opt_ || !omit_fp_ || ssp_ || no_red_zone_ || (saved_regs_.empty() && !frame_size_)) return;
+        if (!opt_ || !omit_fp_ || ssp_ || (saved_regs_.empty() && !frame_size_)) return;
         Vec<u8> in;
         Vec<Block*> roots;
         const Vec<u8>& hard = frame_required();
@@ -5128,7 +5097,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Vec<usize> emit_fast_exit() {
         Vec<usize> fix;
-        if (!opt_ || no_red_zone_ || (omit_fp_ && saved_regs_.empty())) return fix;
+        if (!opt_ || (omit_fp_ && saved_regs_.empty())) return fix;
         usize nb = f_.blocks.size();
         struct Step {
             Inst* i;
@@ -5238,7 +5207,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (i->op == Op::Arg) {
                 if (!needed[i->id]) continue;
                 i32 r = param_reg_[i->imm];
-                if (r < 0 || narrow_abi_value(i)) ok = false;
+                if (r < 0) ok = false;
                 over.push_back({i, r});
                 defined[i->id] = 1;
             } else if (i->op == Op::Phi) {
@@ -5882,7 +5851,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Reg s = xs();
             move_to(s, x);
             bool z0 = held_in(z, XMM0), yr = in_reg(y);
-            Mem park = scratch_mem(park_xmm0);
+            Mem park = red_zone(park_xmm0);
             Reg t = xmm_tmp();
             Reg ry = yr ? reg_of(y) : t;
             if (!z0 && yr) {
@@ -5918,7 +5887,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     } else {
                         Reg t = xmm_tmp();
                         move_to(t, z);
-                        zm = scratch_mem(park_vconst);
+                        zm = red_zone(park_vconst);
                         a_.vmovdqu_mr(zm, t, l);
                     }
                 }
@@ -5952,7 +5921,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 } else if (!in_reg(y)) {
                     Reg t = xmm_tmp();
                     move_to(t, y);
-                    ym = scratch_mem(park_vconst);
+                    ym = red_zone(park_vconst);
                     a_.vmovdqu_mr(ym, t, enc & vop_l256);
                 }
                 Reg rx = get_xmm(x, XTmp), rz = get_xmm(z, XS);
@@ -6354,7 +6323,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool tmp_saved_ = false;
     bool nested_sym_ = false;
 
-    Mem tmp_park() const { return scratch_mem(park_xmm_tmp); }
+    static Mem tmp_park() { return red_zone(park_xmm_tmp); }
     Reg quiet_xmm() const {
         for (i8 r : rf_->order[RegisterFile::Float])
             if (r >= XMM8 && r <= XMM13 && !(used_mask_ >> r & 1)) return static_cast<Reg>(r);
@@ -6365,7 +6334,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (usize k = fl.size(); k-- > 0;)
             if (i8 r = fl[k]; !(busy >> r & 1)) {
                 saved = true;
-                xmm_store(scratch_mem(park), static_cast<Reg>(r));
+                xmm_store(red_zone(park), static_cast<Reg>(r));
                 return static_cast<Reg>(r);
             }
         return NoReg;
@@ -6446,7 +6415,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Reg tmp_gpr_ = NoReg;
     bool gpr_saved_ = false;
-    Mem gpr_park() const { return scratch_mem(park_gpr); }
+    static Mem gpr_park() { return red_zone(park_gpr); }
     RegMask busy_regs() {
         RegMask busy = 0;
         auto mark = [&](Inst* o) {
@@ -6544,7 +6513,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Reg tmp1_gpr_ = NoReg;
     bool gpr1_saved_ = false;
-    Mem gpr1_park() const { return scratch_mem(park_gpr1); }
+    static Mem gpr1_park() { return red_zone(park_gpr1); }
     bool fixed_scratch1() const { return fast_tmp_ != NoReg || (cur_inst_ && owns_r11(cur_inst_)); }
     Reg scratch1() {
         if (tmp1_gpr_ != NoReg) return tmp1_gpr_;
@@ -6563,7 +6532,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool is_scratch1(Reg r) const { return r != NoReg && (r == tmp1_gpr_ || (r == R11 && fixed_scratch1())); }
     Reg tmp2_gpr_ = NoReg;
     bool gpr2_saved_ = false;
-    Mem gpr2_park() const { return scratch_mem(park_gpr2); }
+    static Mem gpr2_park() { return red_zone(park_gpr2); }
     Reg scratch2() {
         if (fast_tmp_ != NoReg || (cur_inst_ && owns_rax(cur_inst_))) return RAX;
         if (tmp2_gpr_ == NoReg) tmp2_gpr_ = pick_gpr_tmp(NoReg, gpr2_park(), gpr2_saved_);
@@ -6672,7 +6641,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             tmp_xmm_ = NoReg;
         }
         if (!(keep & 16)) {
-            if (xs_saved_) xmm_load(tmp_xs_, scratch_mem(park_xs));
+            if (xs_saved_) xmm_load(tmp_xs_, red_zone(park_xs));
             xs_saved_ = false;
             tmp_xs_ = NoReg;
         }
@@ -7040,14 +7009,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         else if (r == x) {
                             r = q = mk != XMM0 && x != XMM0 ? XMM0 : mk != XMM1 && x != XMM1 ? XMM1 : XMM2;
                             if (has_zmm_) xmm_copy(ZMM16, q);
-                            else xmm_store(scratch_mem(park_vconst), q);
+                            else xmm_store(red_zone(park_vconst), q);
                         }
                         move_to(r, i->ops[3]);
                         Mem vm{base, x, u8(enc >> vop_imm_shift), 0};
                         a_.vex_rm(2, 1, u8(enc), r, mk, vm, l, vw);
                         finish(i, r);
                         if (q != NoReg && has_zmm_) xmm_copy(q, ZMM16), a_.evex_rr(1, 1, 0xEF, ZMM16, ZMM16, ZMM16, 0);
-                        else if (q != NoReg) xmm_load(q, scratch_mem(park_vconst));
+                        else if (q != NoReg) xmm_load(q, red_zone(park_vconst));
                         return;
                     }
                     Reg mk = get_xmm(i->ops[1], XTmp);
@@ -7532,7 +7501,6 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
                 load_pinned_masks();
-                if (narrow_abi_value(i)) extend_abi_value(i, RAX);
                 if (i->ty != Ty::None) finish(i, sse_arg(i->ty) ? XMM0 : RAX);
                 restore_after_call(i);
                 return;
@@ -8035,8 +8003,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     s_->img.mod = &m;
     s_->img.optimize = opts_.optimize && !m.optimize_size;
-    s_->img.freestanding = opts_.freestanding;
-    if (!opts_.freestanding) s_->img.link.tcb = add_tcb_global(m);
+    s_->img.link.tcb = add_tcb_global(m);
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     s_->memo_calls.clear();
     if (memo_on)
@@ -8354,8 +8321,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
     h.w.clear();
     h.field("ftlc function code 3").field(salt);
     key_u64(h, o.isa & (Avx | Bmi | Bmi2 | Lzcnt));
-    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9
-                   | u64(o.freestanding) << 10 | u64(o.no_red_zone) << 11);
+    key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9);
     key_u64(h, u64(m.avx2) | u64(m.zmm) << 1 | u64(m.popcnt) << 2 | u64(m.fma) << 3 | u64(m.avx512) << 4
                    | u64(m.null_checks) << 5 | u64(m.optimize_size) << 6);
     if (f.raises_isa) key_u64(h, f.target_isa);
@@ -8457,7 +8423,7 @@ String encode_code(const FuncCode& fc, CodeRefs& refs) {
         code_put(out, u64(i64(r.index)));
         code_put(out, u64(r.addend));
         code_put(out, u64(r.is_string) | u64(r.tls) << 1 | u64(r.pool) << 2 | u64(r.local) << 3 | u64(r.code) << 4
-                          | u64(r.rel) << 5 | u64(r.wide) << 6);
+                          | u64(r.rel) << 5);
     }
     code_put(out, fc.calls.size());
     for (const CallFix& c : fc.calls) {
@@ -8490,11 +8456,9 @@ bool decode_code(StringView in, const CodeRefs& refs, FuncCode& fc) {
     if (!get(n)) return false;
     for (u64 k = 0; k < n; ++k) {
         u64 at, index, addend, bits;
-        if (!get(at) || !get(index) || !get(addend) || !get(bits) || at > fc.a.code.size()) return false;
-        bool wide = (bits & 64) != 0;
-        if (fc.a.code.size() - at < (wide ? 8u : 4u)) return false;
+        if (!get(at) || !get(index) || !get(addend) || !get(bits) || at + 4 > fc.a.code.size()) return false;
         SymReloc r{static_cast<u32>(at), i32(i64(index)), i64(addend),
-                   (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0, wide};
+                   (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0, (bits & 32) != 0};
         if (!r.pool && !r.local && !r.code) {
             const Vec<i32>& list = (r.is_string ? refs.strings : refs.globals).list;
             if (r.index < 0 || usize(r.index) >= list.size()) return false;
@@ -8850,7 +8814,7 @@ bool Executable::take_copy(IR::Function& dup, const IR::Function& rep) {
 bool Executable::same_code(const IR::Function& a, const IR::Function& b) {
     const FuncCode &x = *static_cast<const FuncCode*>(a.code), &y = *static_cast<const FuncCode*>(b.code);
     auto abs = [](const SymReloc& r) {
-        return std::tuple(r.at, r.index, r.addend, r.is_string, r.tls, r.pool, r.local, r.code, r.rel, r.wide);
+        return std::tuple(r.at, r.index, r.addend, r.is_string, r.tls, r.pool, r.local, r.code, r.rel);
     };
     auto call = [](const CallFix& c) { return std::tuple(c.at, c.target, c.table); };
     auto pool = [](const PoolReq& p) { return std::pair(p.kind, p.bits); };
@@ -8878,10 +8842,10 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    if (!opts_.freestanding) emit_start(img, m, opts_.stack_protector != 0);
+    emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
-    if (opts_.debug && !opts_.freestanding) {
+    if (opts_.debug) {
         FuncDebug d;
         d.end = u32(img.a.code.size());
         d.has_cfi = d.outermost = true;
@@ -8897,9 +8861,6 @@ void Executable::write(const char* path) {
     append_host_thunks(img, m);
 #endif
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
-#if defined(FTL_OS_LINUX)
-    if (opts_.freestanding) return write_elf_object(path, img.link, m);
-#endif
     write_executable(path, img.link, m);
 }
 

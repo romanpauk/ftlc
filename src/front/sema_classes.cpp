@@ -654,8 +654,6 @@ u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     if (lx_.attrs.empty() || in_runtime()) return 0;
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
-    if (lex_options.freestanding && (a.alias || a.section || a.init_fn[0] || a.init_fn[1]))
-        fatal(f->loc, "function aliases, custom sections and startup attributes are not supported in freestanding objects");
     if (a.fn & FnAttr::AlwaysInline) f->always_inline = true;
     f->attrs |= u16(a.fn & ~FnAttr::AlwaysInline);
     if (a.format) format_attr_[f] = a.format;

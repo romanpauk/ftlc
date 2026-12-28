@@ -25,28 +25,6 @@ ftlc -MD -MF dep.d main.c   # make dependencies (also -MMD -MT -MP)
 An object file (`-c`) and an archive of them hold the source text, absolute paths and the `-D` definitions:
 treat them as source; only `ftlc` can link them. To share a program without its source, ship the linked executable.
 
-### Freestanding C
-
-On x86-64, `-ffreestanding -c` writes a native ELF relocatable object. Link it with GNU ld or lld
-using your own startup code and linker script. The mode defines `__STDC_HOSTED__` to `0` and needs
-no `main`. Use `-ffreestanding -E` to preprocess or `-ffreestanding -fsyntax-only` to check a source file.
-Use `-mno-red-zone` when the execution environment can overwrite memory below the stack pointer.
-
-```sh
-ftlc -ffreestanding -march=x86-64 -mno-red-zone -c app.c -o app.o
-as --64 start.S -o start.o
-ld -T layout.ld -o app start.o app.o
-```
-
-External function signatures use the SysV ABI for ordinary scalar values and data pointers.
-The object uses the small non-PIE code model. Project code supplies any referenced memory helpers
-such as `memcpy` or `memset`. FTLC provides `<float.h>`, `<iso646.h>`, `<limits.h>`, `<stdalign.h>`,
-`<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<stdnoreturn.h>`, and the four memory functions in
-`<string.h>`. Use `-nostdinc` to use only project headers.
-
-The mode currently excludes C++, function pointers, TLS, weak symbols, external aggregate or
-variadic signatures, explicit function sections, PIC, and debug information.
-
 ## Speed
 
 ```sh

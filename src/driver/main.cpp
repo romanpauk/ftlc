@@ -13,7 +13,6 @@
 
 #include "backend/backend.h"
 #include "front/libimage.h"
-#include "front/freestanding.h"
 #include "plugin/emit.h"
 #include "plugin/load.h"
 #include "front/parser.h"
@@ -260,10 +259,6 @@ struct Options {
     bool c_before_c23 = false;
     bool gnu89_inline = false;
     bool compile_only = false;
-    bool freestanding = false;
-    bool no_red_zone = false;
-    bool no_builtin = false;
-    bool no_stdinc = false;
     bool syntax_only = false;
     u8 test_crash = 0;
     bool preprocess = false;
@@ -400,8 +395,6 @@ constexpr Pair<const char*, const char*> help_topics[] = {
     {"output",
      "-o <file>\twrite the program to <file> (default: a.out)\n"
      "-c\tcompile only: one .o file per source file\n"
-     "-ffreestanding\twith -c, write ELF objects for an external linker (x86-64 C)\n"
-     "-mno-red-zone\tdo not use the red zone in freestanding code\n"
      "-S\twrite an assembly listing (.s)\n"
      "-g\tadd debug information (-O0 unless -O is given)\n"
      "-E\tpreprocess only, to standard output\n"
@@ -808,7 +801,7 @@ constexpr AcceptedOption accepted_f_options[] = {
     {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"}, {"-ffp-contract=*"},
     {"-f[no-]trapping-math"}, {"-fexcess-precision=*"},
     {"-f[no-]exceptions"}, {"-f[no-]rtti"}, {"-f[no-]asynchronous-unwind-tables"}, {"-f[no-]unwind-tables"},
-    {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"},
+    {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"}, {"-fhosted"},
     {"-fcontracts-client-check=none"}, {"-fcontracts-definition-check=on"}, {"-f[no-]contract-checks-outlined"},
     {"-f[no-]contract-disable-optimized-checks"}, {"-f[no-]contracts-conservative-ipa"},
     {"-fstrong-eval-order"}, {"-fstrong-eval-order=all"}, {"-fsigned-bitfields"}, {"-fuse-cxa-atexit"},
@@ -921,10 +914,6 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-o" && i + 1 < argc) o.output = argv[++i], o.output_set = true;
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
         else if (a == "-c") o.compile_only = true;
-        else if (a == "-ffreestanding" || a == "-fno-hosted") o.freestanding = true;
-        else if (a == "-fhosted" || a == "-fno-freestanding") o.freestanding = false;
-        else if (a == "-mno-red-zone" || a == "-mred-zone") o.no_red_zone = a == "-mno-red-zone";
-        else if (a == "-fno-builtin") o.no_builtin = true;
         else if (a == "-E") o.preprocess = true;
         else if (a == "-P") o.linemarkers = false;
         else if (a == "-dM") o.dump_macros = true;
@@ -993,8 +982,7 @@ Options parse_args(int argc, char** argv) {
         }
         else if (!Ftl::target_os_unix && wasm_feature_option(a)) continue;
         else if ((a == "-Xlinker" || a == "-Xassembler") && i + 1 < argc) ++i;
-        else if (a == "-nostdinc") o.no_stdinc = true;
-        else if (a == "-nostdinc++" || a == "-save-temps") continue;
+        else if (a == "-nostdinc" || a == "-nostdinc++" || a == "-save-temps") continue;
         else if ((a.starts_with("-l") || a.starts_with("-L")) && (a.size() > 2 || i + 1 < argc)) {
             String v = a.size() > 2 ? a.substr(2) : String(argv[++i]);
             if (a[1] == 'L') o.lib_dirs.push_back(std::move(v));
@@ -1892,47 +1880,6 @@ Options::Lang input_lang(const Options& opt, StringView path, usize k = 0) {
     if (int a = asm_extension(path)) return a == 1 ? Options::Lang::Asm : Options::Lang::AsmCpp;
     bool c = path.ends_with(".c") || path.ends_with(".i") || path.ends_with(".h");
     return c ? Options::Lang::C : Options::Lang::Cxx;
-}
-
-void check_freestanding_options(const Options& opt) {
-    if (!opt.freestanding) {
-        if (opt.no_red_zone) option_error("'-mno-red-zone' requires '-ffreestanding'");
-        if (opt.no_builtin) option_error("'-fno-builtin' requires '-ffreestanding'");
-        return;
-    }
-    if (!Ftl::target_is_x64 || !Ftl::target_os_linux)
-        option_error("'-ffreestanding' is supported for x86-64 ELF C objects only");
-    if (opt.assembly || (!opt.compile_only && !opt.preprocess && !opt.syntax_only))
-        option_error("'-ffreestanding' requires '-c', '-E' or '-fsyntax-only'; link the objects with an external linker");
-    for (usize k = 0; k < opt.inputs.size(); ++k)
-        if (is_object_path(opt.inputs[k]) || input_lang(opt, opt.inputs[k], k) != Options::Lang::C)
-            option_error("'%s': '-ffreestanding' accepts C source files only", opt.inputs[k]);
-    if (opt.link.debug || opt.pic || opt.pie || opt.link.common || opt.link.ssp || opt.link.ssp_strong
-        || opt.link.ssp_all || Ftl::sanitize.checks || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty())
-        option_error("'-ffreestanding' does not support debug info, PIC/PIE, common symbols or runtime instrumentation");
-}
-
-void check_freestanding_program(Ftl::Program& prog) {
-    using namespace Ftl;
-    auto abi_type = [](const Type* t) {
-        return t->kind <= TypeKind::Ptr && t->size <= 8 && !t->bitw && !freestanding_function_pointer(t);
-    };
-    for (Func* f : prog.funcs) {
-        if (f->body && !(f->attrs & FnAttr::Internal)) prog.roots.push_back(f);
-        if (!f->body && !f->referenced) continue;
-        if (f->attrs & FnAttr::Weak) fatal(f->loc, "weak functions are not supported in freestanding objects");
-        if (!(f->attrs & FnAttr::Internal)
-            && (f->ty->variadic || f->ty->noproto || !abi_type(f->ty->base)
-                || !std::ranges::all_of(f->ty->params, abi_type)))
-            fatal(f->loc, "'{}' needs a prototyped SysV signature with scalar or data-pointer types",
-                  interner().name(f->name));
-    }
-    for (const Var* g : prog.globals) {
-        if (g->tls) fatal(g->loc, "thread-local storage is not supported in freestanding objects");
-        if (g->object_weak) fatal(g->loc, "weak variables are not supported in freestanding objects");
-        if (!g->object_local && freestanding_function_pointer(g->ty))
-            fatal(g->loc, "function pointers are not supported in freestanding objects");
-    }
 }
 
 }
@@ -2865,8 +2812,6 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
-    lex_options.freestanding = opt.freestanding;
-    lex_options.no_stdinc = opt.freestanding && opt.no_stdinc;
     Ftl::loop_stats_on = opt.time_phases;
     auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
     auto loops = [&opt] { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; };
@@ -3035,19 +2980,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
-    auto [img, img_size] = opt.freestanding ? Pair<const void*, usize>{} : library_image();
+    auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
-    bool from_image = !opt.freestanding && load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
+    bool from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
                                          !Ftl::debug_env().libimage);
-    if (opt.freestanding) {
-        lib_from = "freestanding headers";
-        init_keywords();
-        lex_options.cxx = false;
-        set_diag_file("<ftlc freestanding>");
-        // A prefix token keeps user attributes away from token zero, which denotes no attribute.
-        lex(opt.no_stdinc ? ";" : freestanding_declarations, lx);
-    } else if (!from_image) {
+    if (!from_image) {
         lib_from = "source (no usable image)";
         if (img && !Ftl::debug_env().libimage && !library_image_current(img, img_size) && !Ftl::diag_no_warnings())
             Ftl::diag_driver_message(false, "the embedded library image is stale or corrupt (another library source or "
@@ -3201,7 +3139,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor;
     Program prog = parse(lx, user_start, cxx);
-    if (opt.freestanding) check_freestanding_program(prog);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3231,7 +3168,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         diag_summary();
         return 0;
     }
-    if (object && !opt.freestanding) {
+    if (object) {
         if (cache_session) cache_session->inputs_done();
         Unit& u = (*units)[0];
         UnorderedSet<StringView> seen;
@@ -3260,8 +3197,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor && !opt.freestanding) fatal("undefined reference to 'main'");
-    if (!prog.main && !opt.freestanding)
+    if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
+    if (!prog.main)
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit) prog.roots.push_back(f);
     Vec<Plugin::Emitted> emitted;
@@ -3293,8 +3230,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (warn_on(Warn::UnusedFunction)) lo.reached = &reached;
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
-    lo.link = !opt.assembly && !opt.freestanding;
-    lo.freestanding = opt.freestanding;
+    lo.link = !opt.assembly;
     IR::Module mod = IR::lower(prog, lo);
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
@@ -3337,14 +3273,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
-    co.freestanding = opt.freestanding;
-    co.no_red_zone = opt.no_red_zone;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
-    if (Ftl::target_is_x64 && !opt.freestanding && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
+    if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
         && !co.symbols && !debug_env().syms) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
@@ -3367,7 +3301,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
-        if (!undefined_uses.empty() && !opt.assembly && !opt.freestanding) {
+        if (!undefined_uses.empty() && !opt.assembly) {
             link_again(prog, undefined_uses);
             IR::report_undefined(prog, undefined_uses, lo.units);
         }
@@ -3416,17 +3350,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if (cache_session) cache_session->inputs_done();
-    const char* output = opt.freestanding ? object : opt.output.c_str();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
-    exe.write(output);
+    exe.write(opt.output.c_str());
     Ftl::output_copy = nullptr;
-    if (cache_session) cache_session->wrote(opt.freestanding ? 'f' : 'x', output, std::move(exe_bytes));
-    if (opt.freestanding) {
-        if (opt.deps) object_deps();
-        diag_summary();
-        return 0;
-    }
+    if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
         Vec<String> outputs;
         if (opt.output != "/dev/null" || !opt.plugin_out.empty()) {
@@ -3670,7 +3598,6 @@ int main_on_large_stack(int argc, char** argv) {
     }
     WpArgs wp = expand_wp_options(argc, argv);
     Options opt = parse_args(wp.argc, wp.argv);
-    check_freestanding_options(opt);
 #if defined(__ftl_windows__)
     if (opt.output_set && !opt.compile_only && !opt.assembly && !opt.preprocess && !opt.syntax_only
         && opt.output.find('.', opt.output.rfind('/') + 1) == String::npos && !opt.output.starts_with("/dev/")

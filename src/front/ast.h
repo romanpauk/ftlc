@@ -428,8 +428,6 @@ struct Var {
     bool tls_undef = false;
     bool weak_undef = false;
     bool undefined = false;
-    bool object_local = true;
-    bool object_weak = false;
     bool lazy_guard = false;
     bool addr_taken = false;
     bool written = false;

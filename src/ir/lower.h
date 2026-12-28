@@ -20,7 +20,6 @@ struct LowerOptions {
     bool debug_vars = false;
     bool call_scan = false;
     bool link = false;
-    bool freestanding = false;
     const Vec<String>* units = nullptr;
     UnorderedSet<const Func*>* reached = nullptr;
     Vec<UndefinedUse>* undefined = nullptr;

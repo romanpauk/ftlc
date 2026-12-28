@@ -7176,7 +7176,6 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
                 declare(name, EntryKind::Var, v, 0, loc);
         }
     if (u32 to = var_attrs_ && var_attrs_->alias ? var_attrs_->alias - 1 : name; to != name && !in_runtime()) {
-        if (lex_options.freestanding) fatal(loc, "variable aliases are not supported in freestanding objects");
         const Entry* te = lookup(to);
         StringView n = interner().name(name), tn = interner().name(to);
         if (!te)
@@ -7238,7 +7237,6 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         Var* g = new_var(name, ty);
         g->loc = loc;
         g->global = true;
-        g->object_local = decl_internal_;
         g->tls = ds.is_tls;
         g->is_const = cxx() ? decl_const(ty, ds) : c_const;
         g->data.assign(ty->size, 0);
@@ -7368,10 +7366,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (!ds.is_extern || init || paren) g->undefined = g->weak_undef = false;
     else if (fresh && !in_runtime()) (weak_definition() || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
     else if (g->undefined && weak_definition()) g->undefined = false, g->weak_undef = true;
-    if (weak_definition() || pragma_weak(name)) {
-        g->object_weak = true;
-        made_weak(g);
-    }
+    if (weak_definition() || pragma_weak(name)) made_weak(g);
     if (tu_main_lines_ && ds.is_inline && cxx() && (!ds.is_extern || init || paren)) inline_var_defined_.insert(g);
     if (cxx() && ty->kind == TypeKind::Ref) {
         if (paren && args.size() == 1) init = args[0];
